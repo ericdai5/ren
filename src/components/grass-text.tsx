@@ -1,9 +1,12 @@
 "use client";
 
-import { Fragment, useEffect, useRef } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import { type Step, followCharacter } from "./character-steps";
 
-// The body's outline in px, measured from the middle of its box: a narrow trunk with wide arms.
+// Rows lower on the screen are closer, so each is set this many times the size of the row above it.
+const ROW_GROWTH = 1.08;
+
+// The body's outline in px at its drawn size, measured from the middle of its box: a narrow trunk with wide arms.
 const TRUNK_HALF_WIDTH_PX = 20;
 const ARM_REACH_PX = 27;
 const ARM_LEVEL_PX = 6;
@@ -51,9 +54,75 @@ function roomNeeded(dy: number) {
   return beside * (TRUNK_HALF_WIDTH_PX + GAP_PX) + ARM_REACH_PX * arms;
 }
 
+// Fills each row with the words that fit, given that every row down is set larger and so holds less.
+// Widths are at the first row's size. Returns the word each row starts with.
+function breakIntoRows(
+  wordWidths: number[],
+  spaceWidth: number,
+  available: number
+) {
+  const starts = [0];
+  let rowWidth = 0;
+  wordWidths.forEach((wordWidth, i) => {
+    const size = ROW_GROWTH ** (starts.length - 1);
+    const widened =
+      rowWidth === 0 ? wordWidth : rowWidth + spaceWidth + wordWidth;
+    if (rowWidth > 0 && widened * size > available) {
+      starts.push(i);
+      rowWidth = wordWidth;
+    } else {
+      rowWidth = widened;
+    }
+  });
+  return starts;
+}
+
 export function GrassText({ text }: { text: string }) {
   const rootRef = useRef<HTMLParagraphElement>(null);
+  const spaceRef = useRef<HTMLSpanElement>(null);
+  const words = text.split(" ");
+  // The word each row starts with. Until the words have been measured the browser wraps them itself.
+  const [rowStarts, setRowStarts] = useState<number[] | null>(null);
+  const rows = rowStarts?.join();
 
+  useEffect(() => {
+    const root = rootRef.current;
+    const space = spaceRef.current;
+    if (!root || !space) return;
+    let fittedFor = "";
+
+    const fit = () => {
+      const fontSize = parseFloat(getComputedStyle(root).fontSize);
+      // Rows only need refitting when the room, the type size or the loaded fonts change.
+      const fitting = `${root.clientWidth} ${fontSize} ${document.fonts.status}`;
+      if (fitting === fittedFor) return;
+      fittedFor = fitting;
+
+      // Words already sit in rows of different sizes, so each is measured back at the first row's size.
+      const wordWidths = Array.from(
+        root.querySelectorAll<HTMLElement>("[data-word]"),
+        (word) =>
+          (word.getBoundingClientRect().width * fontSize) /
+          parseFloat(getComputedStyle(word).fontSize)
+      );
+      const starts = breakIntoRows(
+        wordWidths,
+        space.getBoundingClientRect().width,
+        root.clientWidth
+      );
+      setRowStarts((current) =>
+        current?.join() === starts.join() ? current : starts
+      );
+    };
+
+    fit();
+    const resizes = new ResizeObserver(fit);
+    resizes.observe(root);
+    document.fonts.ready.then(fit);
+    return () => resizes.disconnect();
+  }, [text]);
+
+  // The letters are different elements whenever the rows change, so this starts over with them.
   useEffect(() => {
     const root = rootRef.current;
     if (!root) return;
@@ -88,14 +157,14 @@ export function GrassText({ text }: { text: string }) {
       }
     };
 
-    const sway = ({ x, y, dt }: Step) => {
+    const sway = ({ x, y, size, dt }: Step) => {
       const origin = root.getBoundingClientRect();
       const bodyX = x - origin.left;
       const bodyY = y - origin.top;
 
       for (const blade of blades) {
         const dx = blade.x - bodyX;
-        const room = roomNeeded(blade.y - bodyY);
+        const room = roomNeeded((blade.y - bodyY) / size) * size;
         const distance = Math.abs(dx);
         const give =
           distance < room * SPREAD
@@ -148,28 +217,50 @@ export function GrassText({ text }: { text: string }) {
       resizes.disconnect();
       for (const blade of blades) blade.element.style.transform = "";
     };
-  }, []);
+  }, [rows]);
+
+  const renderWords = (from: number, to: number) =>
+    words.slice(from, to).map((word, w) => (
+      <Fragment key={w}>
+        {w > 0 && " "}
+        <span data-word className="inline-block whitespace-nowrap">
+          {Array.from(word, (letter, l) => (
+            <span
+              key={l}
+              data-blade
+              className="inline-block origin-[50%_85%]"
+            >
+              {letter}
+            </span>
+          ))}
+        </span>
+      </Fragment>
+    ));
 
   return (
     <p ref={rootRef} className="relative">
       <span className="sr-only">{text}</span>
+      <span
+        ref={spaceRef}
+        aria-hidden
+        className="invisible absolute whitespace-pre"
+      >
+        {" "}
+      </span>
       <span aria-hidden>
-        {text.split(" ").map((word, w) => (
-          <Fragment key={w}>
-            {w > 0 && " "}
-            <span className="inline-block whitespace-nowrap">
-              {Array.from(word, (letter, l) => (
-                <span
-                  key={l}
-                  data-blade
-                  className="inline-block origin-[50%_85%]"
-                >
-                  {letter}
+        {rowStarts
+          ? rowStarts.map((from, r) => (
+              <span
+                key={r}
+                className="flex justify-center"
+                style={{ fontSize: `${ROW_GROWTH ** r}em` }}
+              >
+                <span className="whitespace-nowrap">
+                  {renderWords(from, rowStarts[r + 1] ?? words.length)}
                 </span>
-              ))}
-            </span>
-          </Fragment>
-        ))}
+              </span>
+            ))
+          : renderWords(0, words.length)}
       </span>
     </p>
   );

@@ -4,12 +4,14 @@ import { useEffect, useRef } from "react";
 import {
   FACE_AT,
   RESTING_SHAPE,
+  ROOM_AT,
   STILL,
   VIEW_BOX,
   shapeCharacter,
 } from "./character-rig";
 import { reportStep } from "./character-steps";
 
+// Speeds are for the character at its drawn size; far away it is smaller and covers less of the screen.
 // Far clicks and held keys are walked at full pace; the nearest clicks at a shuffle.
 const WALK_SPEED_PX_PER_S = 300;
 const SHUFFLE_SPEED_PX_PER_S = 90;
@@ -22,6 +24,16 @@ const STEP_SIZE = { shuffle: 0.4, stride: 1 };
 const STEP_RAD_PER_S = { shuffle: 20, stride: 12 };
 const EDGE_MARGIN_PX = 16;
 const GAZE_FULL_AT_PX = 180;
+// The drawing is wider and taller than the character's box by the rig's room on every side.
+const DRAWING_INSET = `${-ROOM_AT.y * 100}% ${-ROOM_AT.x * 100}%`;
+
+// The screen is ground seen from the front: up is farther away, down is closer.
+// The character is its drawn size where the layout puts it, and grows by this much per screen height walked down.
+const GROWTH_PER_SCREEN = 0.7;
+const SIZE_LIMITS = { min: 0.65, max: 1.5 };
+// Walking up is walking away: the character turns its back once this much of its movement is upward.
+const AWAY_ABOVE = 0.35;
+const TURN_TIME_S = 0.4;
 
 // Sway is how far the top of the head trails the feet, in viewBox units.
 const SWAY_STIFFNESS = 140;
@@ -70,6 +82,9 @@ export function Character() {
     let walkingToward = 1;
     let gazeX = 1;
     let gazeY = 0;
+    // 0 facing us, 1 turned right round by its right side, -1 right round by its left.
+    let turned = 0;
+    let turnSide = 1;
     let gait = 0;
     let stride = 0;
     let sideways = 0;
@@ -83,6 +98,15 @@ export function Character() {
     let cruise = WALK_SPEED_PX_PER_S;
     let frame = 0;
     let lastTime = 0;
+
+    const sizeAt = (offsetY: number) =>
+      clamp(
+        1 +
+          (GROWTH_PER_SCREEN * offsetY) /
+            document.documentElement.clientHeight,
+        SIZE_LIMITS.min,
+        SIZE_LIMITS.max
+      );
 
     const draw = (shape: typeof RESTING_SHAPE) => {
       outline.setAttribute("d", shape.outline);
@@ -101,13 +125,24 @@ export function Character() {
 
       const rest = home.getBoundingClientRect();
       const viewport = document.documentElement;
-      const minX = EDGE_MARGIN_PX - rest.left;
-      const maxX = viewport.clientWidth - EDGE_MARGIN_PX - rest.right;
-      const minY = EDGE_MARGIN_PX - rest.top;
-      const maxY = viewport.clientHeight - EDGE_MARGIN_PX - rest.bottom;
+      const restX = rest.left + rest.width / 2;
+      const restY = rest.top + rest.height / 2;
+      // The character's box, at the size it has there, stays a margin inside the viewport.
+      const top = EDGE_MARGIN_PX - restY;
+      const bottom = viewport.clientHeight - EDGE_MARGIN_PX - restY;
+      const minY = top + (rest.height / 2) * sizeAt(top);
+      const maxY = bottom - (rest.height / 2) * sizeAt(bottom);
+      const sidesAt = (offsetY: number) => {
+        const reach = EDGE_MARGIN_PX + (rest.width / 2) * sizeAt(offsetY);
+        return {
+          min: reach - restX,
+          max: viewport.clientWidth - reach - restX,
+        };
+      };
 
       const fromX = x;
       const fromY = y;
+      const fromSize = sizeAt(y);
       const keyX = Number(held.has("right")) - Number(held.has("left"));
       const keyY = Number(held.has("down")) - Number(held.has("up"));
       let vx = 0;
@@ -115,17 +150,22 @@ export function Character() {
 
       if (keyX || keyY) {
         destination = null;
-        const length = Math.hypot(keyX, keyY);
-        vx = (keyX / length) * WALK_SPEED_PX_PER_S;
-        vy = (keyY / length) * WALK_SPEED_PX_PER_S;
+        const speed = (WALK_SPEED_PX_PER_S * fromSize) / Math.hypot(keyX, keyY);
+        vx = keyX * speed;
+        vy = keyY * speed;
       } else if (destination) {
-        const dx = clamp(destination.x, minX, maxX) - x;
-        const dy = clamp(destination.y, minY, maxY) - y;
+        const goalY = clamp(destination.y, minY, maxY);
+        const goalSides = sidesAt(goalY);
+        const dx = clamp(destination.x, goalSides.min, goalSides.max) - x;
+        const dy = goalY - y;
         const distance = Math.hypot(dx, dy);
-        const speed = Math.max(
-          Math.min(SLOWEST_APPROACH_PX_PER_S, cruise),
-          cruise * Math.min(1, distance / (cruise * SLOWING_TIME_S))
-        );
+        const speed =
+          fromSize *
+          Math.max(
+            Math.min(SLOWEST_APPROACH_PX_PER_S, cruise),
+            cruise *
+              Math.min(1, distance / fromSize / (cruise * SLOWING_TIME_S))
+          );
         if (speed * dt >= distance) {
           x += dx;
           y += dy;
@@ -136,11 +176,14 @@ export function Character() {
         }
       }
 
-      x = clamp(x + vx * dt, minX, maxX);
       y = clamp(y + vy * dt, minY, maxY);
+      const size = sizeAt(y);
+      const sides = sidesAt(y);
+      x = clamp(x + vx * dt, sides.min, sides.max);
 
-      const movedVx = (x - fromX) / dt;
-      const movedVy = (y - fromY) / dt;
+      // The body's own motion is measured at its drawn size, so it walks the same near and far.
+      const movedVx = (x - fromX) / dt / size;
+      const movedVy = (y - fromY) / dt / size;
       const speed = Math.hypot(movedVx, movedVy);
       const pace = clamp(
         (speed - SHUFFLE_SPEED_PX_PER_S) /
@@ -156,8 +199,10 @@ export function Character() {
       let gazeGoalX = walkingToward;
       let gazeGoalY = 0;
       if (pointer) {
-        const lookX = pointer.x - (rest.left + x + rest.width * FACE_AT.x);
-        const lookY = pointer.y - (rest.top + y + rest.height * FACE_AT.y);
+        const faceX = restX + x + (FACE_AT.x - 0.5) * rest.width * size;
+        const faceY = restY + y + (FACE_AT.y - 0.5) * rest.height * size;
+        const lookX = pointer.x - faceX;
+        const lookY = pointer.y - faceY;
         const distance = Math.hypot(lookX, lookY);
         const pull = Math.min(1, distance / GAZE_FULL_AT_PX) / (distance || 1);
         gazeGoalX = lookX * pull;
@@ -166,6 +211,16 @@ export function Character() {
       const glance = reduceMotion ? 1 : Math.min(1, dt * 12);
       gazeX += (gazeGoalX - gazeX) * glance;
       gazeY += (gazeGoalY - gazeY) * glance;
+
+      // The head turns right round by whichever side the character is already heading or looking.
+      const away = speed > 0 && -movedVy / speed > AWAY_ABOVE;
+      if (away && turned === 0) {
+        turnSide =
+          Math.abs(movedVx) > 1 ? Math.sign(movedVx) : gazeX < 0 ? -1 : 1;
+      }
+      const turnStep = reduceMotion ? 1 : dt / TURN_TIME_S;
+      turned += clamp((away ? turnSide : 0) - turned, -turnStep, turnStep);
+
       gait += (stepSize - gait) * Math.min(1, dt * (stepSize > gait ? 20 : 10));
       calm += ((speed > 0 ? 0 : 1) - calm) * Math.min(1, dt * 3);
       if (speed > 0) {
@@ -191,19 +246,15 @@ export function Character() {
         swayY *= SWAY_LIMIT / reach;
       }
 
-      mover.style.transform = `translate3d(${x}px, ${y}px, 0)`;
+      mover.style.transform = `translate3d(${x}px, ${y}px, 0) scale(${size})`;
 
       if (reduceMotion) {
-        draw(shapeCharacter({ ...STILL, gazeX, gazeY }));
+        draw(shapeCharacter({ ...STILL, gazeX, gazeY, turned }));
         frame = vx === 0 && vy === 0 ? 0 : requestAnimationFrame(tick);
         return;
       }
 
-      reportStep({
-        x: rest.left + x + rest.width / 2,
-        y: rest.top + y + rest.height / 2,
-        dt,
-      });
+      reportStep({ x: restX + x, y: restY + y, size, dt });
       draw(
         shapeCharacter({
           stride,
@@ -213,6 +264,7 @@ export function Character() {
           swayY,
           gazeX,
           gazeY,
+          turned,
           calm,
           seconds: now / 1000,
         })
@@ -253,7 +305,8 @@ export function Character() {
         x: event.clientX - (rest.left + rest.width / 2),
         y: event.clientY - (rest.top + rest.height / 2),
       };
-      const trip = Math.hypot(destination.x - x, destination.y - y);
+      const trip =
+        Math.hypot(destination.x - x, destination.y - y) / sizeAt(y);
       cruise = mix(
         SHUFFLE_SPEED_PX_PER_S,
         WALK_SPEED_PX_PER_S,
@@ -292,14 +345,15 @@ export function Character() {
     <div ref={homeRef} className="relative h-[100px] w-[86px]">
       <div
         ref={moverRef}
-        className="absolute inset-0 z-10 will-change-transform"
+        className="absolute z-10 will-change-transform"
+        style={{ inset: DRAWING_INSET }}
       >
         <svg
           ref={spriteRef}
           role="img"
           aria-label="Ren Logo"
           viewBox={VIEW_BOX}
-          className="h-full w-full overflow-visible"
+          className="block h-full w-full"
         >
           <path className="fill-foreground" d={RESTING_SHAPE.outline} />
           {RESTING_SHAPE.eyes.map((eye, i) => (

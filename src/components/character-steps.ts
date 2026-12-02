@@ -1,5 +1,6 @@
-// Where the middle of the character's body is this frame, in viewport pixels.
-export type Step = { x: number; y: number; dt: number };
+// Where the middle of the character's body is this frame, in viewport pixels,
+// and how large it is there (1 is its drawn size).
+export type Step = { x: number; y: number; size: number; dt: number };
 
 type Follower = (step: Step) => void;
 
