@@ -3,14 +3,21 @@ type Point = { x: number; y: number };
 type RigPoint = Point & {
   side: 0 | 1;
   leg: number;
+  // How much of the arm's bending the point takes on: 0 on the body, 1 once clear of the shoulder.
   arm: number;
+  // Where the point sits on its arm: how far from the shoulder toward the hand, and how far off to the side of that line.
+  along: number;
+  across: number;
   sway: number;
 };
+
+// The line down the middle of a bent arm, from shoulder to hand: where it runs and how far it has curled round by there.
+type Spine = (Point & { curl: number })[];
 
 type Pose = {
   legSwing: number[];
   legLift: number[];
-  armAngle: number[];
+  arms: Spine[];
   roll: number;
   bob: number;
   stretch: number;
@@ -34,6 +41,15 @@ export type Motion = {
   // 0 walking, 1 standing still.
   calm: number;
   seconds: number;
+};
+
+// How far an arm has curled round by the time it reaches the hand, in radians, and how fast that is changing.
+// The hand keeps a curl of its own, which the arm takes on more and more of from shoulder to hand.
+export type ArmSwing = {
+  arm: number;
+  armSpeed: number;
+  hand: number;
+  handSpeed: number;
 };
 
 const OUTLINE =
@@ -72,6 +88,15 @@ const EYE_RISE = 7;
 const ARM_LOWER_RAD = 0.14;
 const ARM_GROWTH = 0.12;
 const LEG_SHORTEN = 0.28;
+// Where each arm leaves the body and where its fingertips end, as x in the drawn outline.
+const ARM_SPANS = [
+  { from: 40, to: 0 },
+  { from: 90, to: 127 },
+];
+// The arm has all of its lowered, larger shape by this far out along it.
+const ARM_RESHAPED_BY = 0.7;
+// The arm joins the body along a wide base, which stays put; by this far out it bends freely.
+const ARM_FREE_BY = 0.4;
 
 // Joints are in viewBox units, listed left then right.
 const HIP_Y = 117;
@@ -97,6 +122,14 @@ const STRETCH = 0.049;
 const ARM_SWING_RAD = 0.22;
 const ARM_DROOP_RAD = 0.1;
 const ARM_FLOP = 1.1;
+// The arm is a spring pulled toward the curl the walk would give it, and the hand a spring pulled
+// toward the arm: a swing overshoots, wobbles, and runs down the arm to the fingertips.
+const ARM_SPRING = { stiffness: 280, damping: 9 };
+const HAND_SPRING = { stiffness: 500, damping: 14 };
+// An arm gives less and less as it nears these curls. Inward it soon comes up against the body.
+const ARM_CURL_LIMIT_RAD = { inward: 0.35, outward: 0.8 };
+// The bent arm is worked out at this many places along its length.
+const ARM_PIECES = 16;
 // Short steps still pick the feet up, so a shuffle reads as stepping and not sliding.
 const SHORT_STEP_PICKUP = 0.36;
 
@@ -107,7 +140,10 @@ const SHIFT_PERIOD_S = 5.3;
 const SHIFT_ROLL_RAD = 0.015;
 const SHIFT_SWAY = 1.8;
 
-const clamp01 = (value: number) => Math.min(Math.max(value, 0), 1);
+const clamp = (value: number, min: number, max: number) =>
+  Math.min(Math.max(value, min), max);
+
+const clamp01 = (value: number) => clamp(value, 0, 1);
 
 const mix = (from: number, to: number, t: number) => from + (to - from) * t;
 
@@ -189,22 +225,23 @@ function cutShort(points: Point[]): Point[] {
   return short;
 }
 
-function rig(point: Point): RigPoint {
-  const side = point.x < PELVIS.x ? 0 : 1;
+// Moves a point of the drawn outline to where the body has it at rest.
+function reshape(point: Point) {
+  const side: 0 | 1 = point.x < PELVIS.x ? 0 : 1;
+  const span = ARM_SPANS[side];
   const inArmBand = point.y > 48 && point.y < 112;
-  const arm = !inArmBand
-    ? 0
-    : side === 0
-      ? smoothstep(40, 12, point.x)
-      : smoothstep(90, 116, point.x);
-  const leg = smoothstep(118, 134, point.y);
+  // How far out along its arm the point is: 0 on the body, 1 at the fingertips.
+  const out = inArmBand
+    ? clamp01((point.x - span.from) / (span.to - span.from))
+    : 0;
 
   const shoulder = SHOULDERS[side];
-  const reach = 1 + ARM_GROWTH * arm;
+  const reshaped = smoothstep(0, ARM_RESHAPED_BY, out);
+  const reach = 1 + ARM_GROWTH * reshaped;
   const lowered = turn(
     (point.x - shoulder.x) * reach,
     (point.y - shoulder.y) * reach,
-    (side === 0 ? -1 : 1) * ARM_LOWER_RAD * arm
+    (side === 0 ? -1 : 1) * ARM_LOWER_RAD * reshaped
   );
   const x = shoulder.x + lowered.x;
   const y =
@@ -212,28 +249,67 @@ function rig(point: Point): RigPoint {
       ? HIP_Y + (point.y - HIP_Y) * (1 - LEG_SHORTEN)
       : shoulder.y + lowered.y;
 
+  return { x, y, side, out };
+}
+
+// Each arm runs in a straight line from its shoulder to the middle of its hand.
+const ARMS = [
+  { x: 10, y: 93 },
+  { x: 116, y: 97 },
+].map((drawnHand, i) => {
+  const hand = reshape(drawnHand);
+  const dx = hand.x - SHOULDERS[i].x;
+  const dy = hand.y - SHOULDERS[i].y;
+  const length = Math.hypot(dx, dy);
+  return { dirX: dx / length, dirY: dy / length, length };
+});
+
+function rig(point: Point): RigPoint {
+  const { x, y, side, out } = reshape(point);
+  const { dirX, dirY } = ARMS[side];
+  const fromShoulderX = x - SHOULDERS[side].x;
+  const fromShoulderY = y - SHOULDERS[side].y;
+
   return {
     x,
     y,
     side,
-    leg,
-    arm,
+    leg: smoothstep(118, 134, point.y),
+    arm: smoothstep(0, ARM_FREE_BY, out),
+    along: fromShoulderX * dirX + fromShoulderY * dirY,
+    across: fromShoulderY * dirX - fromShoulderX * dirY,
     sway: clamp01((GROUND_Y - y) / GROUND_Y) ** 1.5,
   };
 }
 
 const OUTLINE_RIG = cutShort(toCubicPoints(OUTLINE)).map(rig);
-const HANDS = [
-  { x: 10, y: 93 },
-  { x: 116, y: 97 },
-].map(rig);
 
-const ARMS = SHOULDERS.map((shoulder, i) => {
-  const dx = HANDS[i].x - shoulder.x;
-  const dy = HANDS[i].y - shoulder.y;
-  const length = Math.hypot(dx, dy);
-  return { dirX: dx / length, dirY: dy / length, length };
-});
+// Bends an arm into an even curve that has curled round by `armCurl` at the hand, or by `handCurl`
+// there when the hand is behind or ahead of the rest of the arm.
+function bendArm(side: number, armCurl: number, handCurl: number): Spine {
+  const { dirX, dirY, length } = ARMS[side];
+  // A positive curl turns the right arm in toward the body and the left arm out from it.
+  const limited = (angle: number) => {
+    const inward = side === 0 ? angle < 0 : angle > 0;
+    const limit = inward
+      ? ARM_CURL_LIMIT_RAD.inward
+      : ARM_CURL_LIMIT_RAD.outward;
+    return limit * Math.tanh(angle / limit);
+  };
+  const curlAt = (t: number) =>
+    mix(limited(armCurl), limited(handCurl), t) * t;
+  const spine: Spine = [{ ...SHOULDERS[side], curl: 0 }];
+  for (let piece = 1; piece <= ARM_PIECES; piece++) {
+    const from = spine[piece - 1];
+    const heading = turn(dirX, dirY, curlAt((piece - 0.5) / ARM_PIECES));
+    spine.push({
+      x: from.x + (heading.x * length) / ARM_PIECES,
+      y: from.y + (heading.y * length) / ARM_PIECES,
+      curl: curlAt(piece / ARM_PIECES),
+    });
+  }
+  return spine;
+}
 
 function place(point: RigPoint, pose: Pose): Point {
   let { x, y } = point;
@@ -251,14 +327,24 @@ function place(point: RigPoint, pose: Pose): Point {
   }
 
   if (point.arm > 0) {
-    const shoulder = SHOULDERS[point.side];
-    const arm = turn(
-      x - shoulder.x,
-      y - shoulder.y,
-      pose.armAngle[point.side] * point.arm
-    );
-    x = shoulder.x + arm.x;
-    y = shoulder.y + arm.y;
+    const { dirX, dirY, length } = ARMS[point.side];
+    const spine = pose.arms[point.side];
+    // The point keeps its place along the arm's middle line and its distance to the side of it,
+    // so the arm stays as thick as it was however it curves.
+    const onSpine = clamp(point.along, 0, length);
+    const at = (onSpine / length) * ARM_PIECES;
+    const piece = Math.min(Math.floor(at), ARM_PIECES - 1);
+    const from = spine[piece];
+    const to = spine[piece + 1];
+    const heading = turn(dirX, dirY, mix(from.curl, to.curl, at - piece));
+    // Past the middle of the hand the line runs straight on, which keeps the hand's shape.
+    const past = point.along - onSpine;
+    const bentX =
+      mix(from.x, to.x, at - piece) + heading.x * past - heading.y * point.across;
+    const bentY =
+      mix(from.y, to.y, at - piece) + heading.y * past + heading.x * point.across;
+    x = mix(x, bentX, point.arm);
+    y = mix(y, bentY, point.arm);
   }
 
   // Feet stay planted while everything above the hips rocks and bobs.
@@ -278,31 +364,65 @@ function place(point: RigPoint, pose: Pose): Point {
 
 const format = (value: number) => value.toFixed(2);
 
-export function shapeCharacter({
-  stride,
-  gait,
-  sideways,
-  swayX,
-  swayY,
-  gazeX,
-  gazeY,
-  turned,
-  calm,
-  seconds,
-}: Motion) {
+// Long strides throw the body around; short steps leave it almost steady.
+const heaveOf = ({ gait }: Motion) => gait * gait;
+
+const breathOf = ({ seconds }: Motion) =>
+  (seconds / BREATH_PERIOD_S) * 2 * Math.PI;
+
+const shiftOf = ({ seconds }: Motion) =>
+  (seconds / SHIFT_PERIOD_S) * 2 * Math.PI;
+
+// Standing still, the body keeps shifting its weight from side to side.
+const leanOf = (motion: Motion) =>
+  motion.swayX + SHIFT_SWAY * motion.calm * Math.sin(shiftOf(motion) - 0.5);
+
+// The curl the walk and the body's lean would hold each arm in if it had no spring to it.
+function armPulls(motion: Motion) {
+  const heave = heaveOf(motion);
+  const leanX = leanOf(motion);
+  const follow = -ARM_SWING_RAD * heave * Math.cos(motion.stride - 1);
+  const droop =
+    ARM_DROOP_RAD * heave * Math.cos(2 * motion.stride - 1) -
+    BREATH_ARM_RAD * motion.calm * Math.sin(breathOf(motion) - 0.6);
+  return ARMS.map(
+    (arm, i) =>
+      follow +
+      (i === 0 ? -droop : droop) +
+      (ARM_FLOP * (arm.dirX * motion.swayY - arm.dirY * leanX)) / arm.length
+  );
+}
+
+export const hangingArms = (): ArmSwing[] =>
+  ARMS.map(() => ({ arm: 0, armSpeed: 0, hand: 0, handSpeed: 0 }));
+
+// Moves each arm on by dt seconds: the arm springs toward its pull, and the hand toward the arm.
+export function swingArms(swings: ArmSwing[], motion: Motion, dt: number) {
+  armPulls(motion).forEach((pull, i) => {
+    const swing = swings[i];
+    swing.armSpeed +=
+      (ARM_SPRING.stiffness * (pull - swing.arm) -
+        ARM_SPRING.damping * swing.armSpeed) *
+      dt;
+    swing.arm += swing.armSpeed * dt;
+    swing.handSpeed +=
+      (HAND_SPRING.stiffness * (swing.arm - swing.hand) -
+        HAND_SPRING.damping * swing.handSpeed) *
+      dt;
+    swing.hand += swing.handSpeed * dt;
+  });
+}
+
+// Without swings the arms are held exactly where the motion pulls them.
+export function shapeCharacter(motion: Motion, swings?: ArmSwing[]) {
+  const { stride, gait, sideways, swayY, gazeX, gazeY, turned, calm } = motion;
   const swing = Math.sin(stride);
   const rise = Math.cos(stride);
   const pickup = (gait * (1 + SHORT_STEP_PICKUP)) / (gait + SHORT_STEP_PICKUP);
-  // Long strides throw the body around; short steps leave it almost steady.
-  const heave = gait * gait;
-  const breath = (seconds / BREATH_PERIOD_S) * 2 * Math.PI;
-  const shift = (seconds / SHIFT_PERIOD_S) * 2 * Math.PI;
-  const leanX = swayX + SHIFT_SWAY * calm * Math.sin(shift - 0.5);
-
-  const follow = -ARM_SWING_RAD * heave * Math.cos(stride - 1);
-  const droop =
-    ARM_DROOP_RAD * heave * Math.cos(2 * stride - 1) -
-    BREATH_ARM_RAD * calm * Math.sin(breath - 0.6);
+  const heave = heaveOf(motion);
+  const breath = breathOf(motion);
+  const shift = shiftOf(motion);
+  const leanX = leanOf(motion);
 
   const pose: Pose = {
     legSwing: [-swing, swing].map(
@@ -311,11 +431,8 @@ export function shapeCharacter({
     legLift: [-rise, rise].map(
       (leg) => LEG_LIFT * pickup * Math.max(0, leg)
     ),
-    armAngle: ARMS.map(
-      (arm, i) =>
-        follow +
-        (i === 0 ? -droop : droop) +
-        (ARM_FLOP * (arm.dirX * swayY - arm.dirY * leanX)) / arm.length
+    arms: armPulls(motion).map((pull, i) =>
+      bendArm(i, swings ? swings[i].arm : pull, swings ? swings[i].hand : pull)
     ),
     roll:
       -ROLL_RAD * heave * (1 - 0.4 * Math.abs(sideways)) * rise +

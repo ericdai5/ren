@@ -7,7 +7,9 @@ import {
   ROOM_AT,
   STILL,
   VIEW_BOX,
+  hangingArms,
   shapeCharacter,
+  swingArms,
 } from "./character-rig";
 import { reportStep } from "./character-steps";
 
@@ -95,6 +97,7 @@ export function Character() {
     let swayY = 0;
     let swayVx = 0;
     let swayVy = 0;
+    const arms = hangingArms();
     let cruise = WALK_SPEED_PX_PER_S;
     let frame = 0;
     let lastTime = 0;
@@ -255,20 +258,20 @@ export function Character() {
       }
 
       reportStep({ x: restX + x, y: restY + y, size, dt });
-      draw(
-        shapeCharacter({
-          stride,
-          gait,
-          sideways,
-          swayX,
-          swayY,
-          gazeX,
-          gazeY,
-          turned,
-          calm,
-          seconds: now / 1000,
-        })
-      );
+      const motion = {
+        stride,
+        gait,
+        sideways,
+        swayX,
+        swayY,
+        gazeX,
+        gazeY,
+        turned,
+        calm,
+        seconds: now / 1000,
+      };
+      swingArms(arms, motion, dt);
+      draw(shapeCharacter(motion, arms));
       frame = requestAnimationFrame(tick);
     };
 
